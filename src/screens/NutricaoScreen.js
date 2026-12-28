@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -23,6 +23,10 @@ const CUSTOM_FOODS_KEY = '@ginasio_alimentos_custom_v1';
 const DIARY_STORAGE_KEY = '@ginasio_nutricao_diario_v1';
 
 const MEALS = ['Pequeno-almoço', 'Almoço', 'Jantar', 'Snacks'];
+
+const BARCODE_SETTINGS = {
+  barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128'],
+};
 
 const COUNTRY_LABELS = {
   pt: 'Portugal',
@@ -58,6 +62,19 @@ const getLocalDateKey = (date = new Date()) => {
   return `${y}-${m}-${d}`;
 };
 
+const shiftDateKey = (dateKey, deltaDays) => {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(y, m - 1, d + deltaDays);
+  return getLocalDateKey(dt);
+};
+
+const formatDateLabel = (dateKey, todayKey) => {
+  if (dateKey === todayKey) return 'Hoje';
+  if (dateKey === shiftDateKey(todayKey, -1)) return 'Ontem';
+  const [y, m, d] = dateKey.split('-');
+  return `${d}/${m}/${y}`;
+};
+
 const makeId = (prefix) =>
   `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -74,6 +91,20 @@ const numOrZero = (val) => {
 };
 
 const round1 = (val) => Math.round(val * 10) / 10;
+const round2 = (val) => Math.round(val * 100) / 100;
+
+const formatEuro = (val) => `${Number(val).toFixed(2).replace('.', ',')} €`;
+
+const computeEntryCost = (grams, unitPrice, packageSizeG) => {
+  if (
+    !Number.isFinite(grams) || grams <= 0 ||
+    !Number.isFinite(unitPrice) || unitPrice <= 0 ||
+    !Number.isFinite(packageSizeG) || packageSizeG <= 0
+  ) {
+    return null;
+  }
+  return round2((unitPrice / packageSizeG) * grams);
+};
 
 const mapOffProduct = (p, fallbackBarcode = '') => {
   const nut = p?.nutriments || {};
@@ -106,6 +137,7 @@ const mapOffProduct = (p, fallbackBarcode = '') => {
     storesHint: String(p?.stores || ''),
     supermarkets: [],
     prices: {},
+    packageSizes: {},
     source: 'off',
   };
 };
@@ -114,6 +146,11 @@ export default function NutricaoScreen() {
   const insets = useSafeAreaInsets();
   const [permission, requestPermission] = useCameraPermissions();
   const scannedRef = useRef(false);
+  const mountTimerRef = useRef(null);
+
+  const todayKey = getLocalDateKey();
+  const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
+  const prevDateKey = shiftDateKey(selectedDateKey, -1);
 
   const [profile, setProfile] = useState(null);
   const [customFoods, setCustomFoods] = useState([]);
@@ -125,7 +162,13 @@ export default function NutricaoScreen() {
   const [searchResults, setSearchResults] = useState([]);
   const [searchNote, setSearchNote] = useState('');
 
+  // Estado da câmara / leitor de código de barras
   const [scannerVisible, setScannerVisible] = useState(false);
+  const [cameraMounted, setCameraMounted] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [cameraKey, setCameraKey] = useState(0);
+  const [cameraFacing, setCameraFacing] = useState('back');
   const [lookingUpBarcode, setLookingUpBarcode] = useState(false);
 
   // Modal de registo do produto encontrado
@@ -134,6 +177,7 @@ export default function NutricaoScreen() {
   const [gramsInput, setGramsInput] = useState('100');
   const [pickedStore, setPickedStore] = useState('');
   const [priceInput, setPriceInput] = useState('');
+  const [packageSizeInput, setPackageSizeInput] = useState('');
 
   // Modal "Adicionar pelo rótulo"
   const [manualModalVisible, setManualModalVisible] = useState(false);
@@ -147,9 +191,38 @@ export default function NutricaoScreen() {
   const [mFat, setMFat] = useState('');
   const [mStore, setMStore] = useState('');
   const [mPrice, setMPrice] = useState('');
+  const [mPackageSize, setMPackageSize] = useState('');
   const [mGrams, setMGrams] = useState('100');
 
-  const todayKey = getLocalDateKey();
+  // Modal de edição de registo existente
+  const [editModalVisible, setEditModalVisible] = useState(false);
+  const [editingEntry, setEditingEntry] = useState(null);
+  const [editGrams, setEditGrams] = useState('');
+  const [editMeal, setEditMeal] = useState(MEALS[0]);
+  const [editStore, setEditStore] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editPackageSize, setEditPackageSize] = useState('');
+
+  const clearMountTimer = useCallback(() => {
+    if (mountTimerRef.current) {
+      clearTimeout(mountTimerRef.current);
+      mountTimerRef.current = null;
+    }
+  }, []);
+
+  const mountCameraSoon = useCallback(
+    (delay = 200) => {
+      clearMountTimer();
+      mountTimerRef.current = setTimeout(() => {
+        setCameraMounted(true);
+      }, delay);
+    },
+    [clearMountTimer]
+  );
+
+  useEffect(() => {
+    return () => clearMountTimer();
+  }, [clearMountTimer]);
 
   useFocusEffect(
     useCallback(() => {
@@ -201,14 +274,19 @@ export default function NutricaoScreen() {
     return Array.from(new Set([...favoriteStores, ...base]));
   }, [favoriteStores, countryCode]);
 
-  const todayEntries = useMemo(
-    () => diary.filter((entry) => entry.dateKey === todayKey),
-    [diary, todayKey]
+  const dayEntries = useMemo(
+    () => diary.filter((entry) => entry.dateKey === selectedDateKey),
+    [diary, selectedDateKey]
+  );
+
+  const prevDayEntries = useMemo(
+    () => diary.filter((entry) => entry.dateKey === prevDateKey),
+    [diary, prevDateKey]
   );
 
   const totals = useMemo(
     () =>
-      todayEntries.reduce(
+      dayEntries.reduce(
         (acc, e) => ({
           kcal: acc.kcal + (Number(e.kcal) || 0),
           protein: acc.protein + (Number(e.protein) || 0),
@@ -217,13 +295,33 @@ export default function NutricaoScreen() {
         }),
         { kcal: 0, protein: 0, carbs: 0, fat: 0 }
       ),
-    [todayEntries]
+    [dayEntries]
   );
+
+  const costStats = useMemo(() => {
+    let total = 0;
+    let pricedCount = 0;
+    dayEntries.forEach((e) => {
+      if (
+        typeof e.estimatedCost === 'number' &&
+        Number.isFinite(e.estimatedCost) &&
+        e.estimatedCost >= 0
+      ) {
+        total += e.estimatedCost;
+        pricedCount += 1;
+      }
+    });
+    return { total: round2(total), pricedCount };
+  }, [dayEntries]);
 
   const kcalGoal = profile?.calories || 2200;
   const proteinGoal = profile?.protein || 150;
   const kcalPct = Math.min(100, Math.round((totals.kcal / kcalGoal) * 100));
   const proteinPct = Math.min(100, Math.round((totals.protein / proteinGoal) * 100));
+  const dailyBudgetRef =
+    typeof profile?.weeklyBudget === 'number' && profile.weeklyBudget > 0
+      ? round2(profile.weeklyBudget / 7)
+      : null;
 
   const saveCustomFoodsList = async (foodObj) => {
     const idx = customFoods.findIndex((item) =>
@@ -245,6 +343,14 @@ export default function NutricaoScreen() {
         ...(existing.prices && typeof existing.prices === 'object' ? existing.prices : {}),
         ...(foodObj.prices && typeof foodObj.prices === 'object' ? foodObj.prices : {}),
       };
+      const mergedSizes = {
+        ...(existing.packageSizes && typeof existing.packageSizes === 'object'
+          ? existing.packageSizes
+          : {}),
+        ...(foodObj.packageSizes && typeof foodObj.packageSizes === 'object'
+          ? foodObj.packageSizes
+          : {}),
+      };
       next = [...customFoods];
       next[idx] = {
         ...existing,
@@ -252,6 +358,7 @@ export default function NutricaoScreen() {
         id: existing.id,
         supermarkets: mergedStores,
         prices: mergedPrices,
+        packageSizes: mergedSizes,
         updatedAt: getLocalDateKey(),
       };
     } else {
@@ -263,23 +370,40 @@ export default function NutricaoScreen() {
     return idx >= 0 ? next[idx] : next[0];
   };
 
-  const addDiaryEntry = async (food, grams, supermarket, mealName) => {
+  const addDiaryEntry = async (
+    food,
+    grams,
+    supermarket,
+    mealName,
+    dateKey = selectedDateKey,
+    unitPrice = null,
+    packageSizeG = null
+  ) => {
     const factor = grams / 100;
     const now = new Date();
+    const estimatedCost = computeEntryCost(grams, unitPrice, packageSizeG);
+
     const entry = {
       id: makeId('log'),
-      dateKey: getLocalDateKey(now),
+      dateKey,
       meal: mealName,
       foodId: food.id,
       barcode: food.barcode || '',
       name: food.name,
       brand: food.brand || '',
       grams: round1(grams),
+      kcal_100g: food.kcal_100g,
+      protein_100g: food.protein_100g,
+      carbs_100g: food.carbs_100g,
+      fat_100g: food.fat_100g,
       kcal: Math.round(food.kcal_100g * factor),
       protein: round1(food.protein_100g * factor),
       carbs: round1(food.carbs_100g * factor),
       fat: round1(food.fat_100g * factor),
       supermarket: supermarket || '',
+      unitPrice: Number.isFinite(unitPrice) && unitPrice > 0 ? round2(unitPrice) : null,
+      packageSizeG: Number.isFinite(packageSizeG) && packageSizeG > 0 ? round1(packageSizeG) : null,
+      estimatedCost,
       source: food.source || 'user',
       time: now.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
     };
@@ -300,7 +424,12 @@ export default function NutricaoScreen() {
       preferred && product.prices && product.prices[preferred] != null
         ? String(product.prices[preferred])
         : '';
+    const existingSize =
+      preferred && product.packageSizes && product.packageSizes[preferred] != null
+        ? String(product.packageSizes[preferred])
+        : '';
     setPriceInput(existingPrice);
+    setPackageSizeInput(existingSize);
     setProductModalVisible(true);
   };
 
@@ -315,6 +444,7 @@ export default function NutricaoScreen() {
     setMFat('');
     setMStore(favoriteStores[0] || '');
     setMPrice('');
+    setMPackageSize('');
     setMGrams('100');
     setManualModalVisible(true);
   };
@@ -323,6 +453,7 @@ export default function NutricaoScreen() {
     if (pickedStore === store) {
       setPickedStore('');
       setPriceInput('');
+      setPackageSizeInput('');
       return;
     }
     setPickedStore(store);
@@ -330,7 +461,12 @@ export default function NutricaoScreen() {
       activeProduct?.prices && activeProduct.prices[store] != null
         ? String(activeProduct.prices[store])
         : '';
+    const existingSize =
+      activeProduct?.packageSizes && activeProduct.packageSizes[store] != null
+        ? String(activeProduct.packageSizes[store])
+        : '';
     setPriceInput(existingPrice);
+    setPackageSizeInput(existingSize);
   };
 
   const handleSearch = async () => {
@@ -415,19 +551,57 @@ export default function NutricaoScreen() {
     }
   };
 
+  const handleCloseScanner = useCallback(() => {
+    clearMountTimer();
+    setScannerVisible(false);
+    setCameraMounted(false);
+    setCameraReady(false);
+    setCameraError('');
+  }, [clearMountTimer]);
+
   const handleOpenScanner = async () => {
-    if (!permission?.granted) {
+    clearMountTimer();
+    setCameraError('');
+    setCameraReady(false);
+    setCameraMounted(false);
+
+    let granted = permission?.granted;
+    if (!granted) {
       const result = await requestPermission();
-      if (!result.granted) {
+      granted = result?.granted;
+      if (!granted) {
         Alert.alert(
           'Permissão necessária',
-          'Ativa o acesso à câmara nas definições do iPhone para ler códigos de barras.'
+          'Ativa o acesso à câmara em Definições → Apps → Expo Go → Câmara.'
         );
         return;
       }
+      await new Promise((resolve) => setTimeout(resolve, 350));
     }
+
     scannedRef.current = false;
+    setCameraKey((k) => k + 1);
     setScannerVisible(true);
+    mountCameraSoon(450);
+  };
+
+  const handleReloadCamera = () => {
+    clearMountTimer();
+    setCameraReady(false);
+    setCameraError('');
+    setCameraMounted(false);
+    setCameraKey((k) => k + 1);
+    mountCameraSoon(200);
+  };
+
+  const handleToggleCameraFacing = () => {
+    clearMountTimer();
+    setCameraReady(false);
+    setCameraError('');
+    setCameraMounted(false);
+    setCameraFacing((prev) => (prev === 'back' ? 'front' : 'back'));
+    setCameraKey((k) => k + 1);
+    mountCameraSoon(200);
   };
 
   const handleBarcodeScanned = async ({ data }) => {
@@ -436,7 +610,7 @@ export default function NutricaoScreen() {
     if (!code) return;
 
     scannedRef.current = true;
-    setScannerVisible(false);
+    handleCloseScanner();
 
     // 1. Procurar primeiro nos produtos guardados no telemóvel
     const localHit = customFoods.find((f) => f.barcode === code);
@@ -496,18 +670,37 @@ export default function NutricaoScreen() {
       return;
     }
 
+    let unitPrice = null;
+    let packageSizeG = null;
+
+    if (priceInput.trim() !== '') {
+      const p = parseNum(priceInput);
+      if (!Number.isFinite(p) || p <= 0) {
+        Alert.alert('Preço inválido', 'Indica um preço maior que zero ou deixa em branco.');
+        return;
+      }
+      unitPrice = round2(p);
+    }
+
+    if (packageSizeInput.trim() !== '') {
+      const sz = parseNum(packageSizeInput);
+      if (!Number.isFinite(sz) || sz <= 0) {
+        Alert.alert(
+          'Peso da embalagem inválido',
+          'Indica o peso total da embalagem em gramas (ex.: 500) ou deixa em branco.'
+        );
+        return;
+      }
+      packageSizeG = round1(sz);
+    }
+
     let foodToLog = activeProduct;
 
     if (pickedStore) {
       const prices = { ...(activeProduct.prices || {}) };
-      const parsedPrice = parseNum(priceInput);
-      if (priceInput.trim() !== '') {
-        if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-          Alert.alert('Preço inválido', 'Indica um preço maior que zero ou deixa em branco.');
-          return;
-        }
-        prices[pickedStore] = Math.round(parsedPrice * 100) / 100;
-      }
+      const packageSizes = { ...(activeProduct.packageSizes || {}) };
+      if (unitPrice != null) prices[pickedStore] = unitPrice;
+      if (packageSizeG != null) packageSizes[pickedStore] = packageSizeG;
 
       const updatedStores = Array.from(
         new Set([...(activeProduct.supermarkets || []), pickedStore])
@@ -517,6 +710,7 @@ export default function NutricaoScreen() {
         ...activeProduct,
         supermarkets: updatedStores,
         prices,
+        packageSizes,
         country: activeProduct.country || countryCode,
       };
 
@@ -528,7 +722,15 @@ export default function NutricaoScreen() {
     }
 
     try {
-      await addDiaryEntry(foodToLog, grams, pickedStore, selectedMeal);
+      await addDiaryEntry(
+        foodToLog,
+        grams,
+        pickedStore,
+        selectedMeal,
+        selectedDateKey,
+        unitPrice,
+        packageSizeG
+      );
       setProductModalVisible(false);
       setActiveProduct(null);
     } catch (e) {
@@ -536,7 +738,7 @@ export default function NutricaoScreen() {
     }
   };
 
-  const handleSaveManual = async (alsoLogToday) => {
+  const handleSaveManual = async (alsoLog) => {
     const cleanName = mName.trim();
     const kcal = parseNum(mKcal);
     const prot = parseNum(mProtein);
@@ -557,18 +759,33 @@ export default function NutricaoScreen() {
       return;
     }
 
-    const prices = {};
-    if (mStore && mPrice.trim() !== '') {
+    let unitPrice = null;
+    if (mPrice.trim() !== '') {
       const p = parseNum(mPrice);
       if (!Number.isFinite(p) || p <= 0) {
         Alert.alert('Preço inválido', 'Indica um preço válido ou deixa em branco.');
         return;
       }
-      prices[mStore] = Math.round(p * 100) / 100;
+      unitPrice = round2(p);
     }
 
+    let packageSizeG = null;
+    if (mPackageSize.trim() !== '') {
+      const sz = parseNum(mPackageSize);
+      if (!Number.isFinite(sz) || sz <= 0) {
+        Alert.alert('Peso inválido', 'Indica o peso da embalagem em gramas ou deixa em branco.');
+        return;
+      }
+      packageSizeG = round1(sz);
+    }
+
+    const prices = {};
+    const packageSizes = {};
+    if (mStore && unitPrice != null) prices[mStore] = unitPrice;
+    if (mStore && packageSizeG != null) packageSizes[mStore] = packageSizeG;
+
     let grams = 100;
-    if (alsoLogToday) {
+    if (alsoLog) {
       grams = parseNum(mGrams);
       if (!Number.isFinite(grams) || grams <= 0) {
         Alert.alert('Quantidade inválida', 'Indica os gramas consumidos.');
@@ -589,24 +806,213 @@ export default function NutricaoScreen() {
       country: countryCode,
       supermarkets: mStore ? [mStore] : [],
       prices,
+      packageSizes,
       source: 'user',
     };
 
     try {
       const saved = await saveCustomFoodsList(newFood);
-      if (alsoLogToday) {
-        await addDiaryEntry(saved, grams, mStore, selectedMeal);
+      if (alsoLog) {
+        await addDiaryEntry(
+          saved,
+          grams,
+          mStore,
+          selectedMeal,
+          selectedDateKey,
+          unitPrice,
+          packageSizeG
+        );
       }
       setManualModalVisible(false);
       Alert.alert(
-        alsoLogToday ? 'Guardado e registado' : 'Produto guardado',
-        alsoLogToday
-          ? 'Adicionado à refeição de hoje e aos teus produtos.'
+        alsoLog ? 'Guardado e registado' : 'Produto guardado',
+        alsoLog
+          ? `Adicionado a ${formatDateLabel(selectedDateKey, todayKey)} e aos teus produtos.`
           : 'Da próxima vez já aparece na pesquisa e no código de barras.'
       );
     } catch (e) {
       Alert.alert('Erro', 'Não foi possível guardar o produto.');
     }
+  };
+
+  // Editar entrada existente do diário
+  const openEditEntryModal = (entry) => {
+    setEditingEntry(entry);
+    setEditGrams(String(entry.grams));
+    setEditMeal(entry.meal || MEALS[0]);
+    setEditStore(entry.supermarket || '');
+    setEditPrice(entry.unitPrice != null ? String(entry.unitPrice) : '');
+    setEditPackageSize(entry.packageSizeG != null ? String(entry.packageSizeG) : '');
+    setEditModalVisible(true);
+  };
+
+  const handleSaveEditEntry = async () => {
+    if (!editingEntry) return;
+    const grams = parseNum(editGrams);
+    if (!Number.isFinite(grams) || grams <= 0) {
+      Alert.alert('Quantidade inválida', 'Indica uma quantidade em gramas maior que zero.');
+      return;
+    }
+
+    let unitPrice = null;
+    if (editPrice.trim() !== '') {
+      const p = parseNum(editPrice);
+      if (!Number.isFinite(p) || p <= 0) {
+        Alert.alert('Preço inválido', 'Indica um preço válido ou deixa em branco.');
+        return;
+      }
+      unitPrice = round2(p);
+    }
+
+    let packageSizeG = null;
+    if (editPackageSize.trim() !== '') {
+      const sz = parseNum(editPackageSize);
+      if (!Number.isFinite(sz) || sz <= 0) {
+        Alert.alert('Peso inválido', 'Indica o peso da embalagem em gramas ou deixa em branco.');
+        return;
+      }
+      packageSizeG = round1(sz);
+    }
+
+    const oldGrams = Number(editingEntry.grams) > 0 ? Number(editingEntry.grams) : 100;
+    const kcal100 =
+      typeof editingEntry.kcal_100g === 'number'
+        ? editingEntry.kcal_100g
+        : (Number(editingEntry.kcal) / oldGrams) * 100;
+    const prot100 =
+      typeof editingEntry.protein_100g === 'number'
+        ? editingEntry.protein_100g
+        : (Number(editingEntry.protein) / oldGrams) * 100;
+    const carbs100 =
+      typeof editingEntry.carbs_100g === 'number'
+        ? editingEntry.carbs_100g
+        : (Number(editingEntry.carbs) / oldGrams) * 100;
+    const fat100 =
+      typeof editingEntry.fat_100g === 'number'
+        ? editingEntry.fat_100g
+        : (Number(editingEntry.fat) / oldGrams) * 100;
+
+    const factor = grams / 100;
+    const estimatedCost = computeEntryCost(grams, unitPrice, packageSizeG);
+
+    const nextDiary = diary.map((item) =>
+      item.id === editingEntry.id
+        ? {
+            ...item,
+            grams: round1(grams),
+            meal: editMeal,
+            supermarket: editStore,
+            kcal_100g: Math.round(kcal100),
+            protein_100g: round1(prot100),
+            carbs_100g: round1(carbs100),
+            fat_100g: round1(fat100),
+            kcal: Math.round(kcal100 * factor),
+            protein: round1(prot100 * factor),
+            carbs: round1(carbs100 * factor),
+            fat: round1(fat100 * factor),
+            unitPrice,
+            packageSizeG,
+            estimatedCost,
+          }
+        : item
+    );
+
+    setDiary(nextDiary);
+    setEditModalVisible(false);
+    setEditingEntry(null);
+
+    try {
+      await AsyncStorage.setItem(DIARY_STORAGE_KEY, JSON.stringify(nextDiary));
+      // Atualiza também o preço/peso guardado no produto para a próxima vez
+      if (editStore && (unitPrice != null || packageSizeG != null)) {
+        const matchIdx = customFoods.findIndex((f) =>
+          editingEntry.barcode && f.barcode
+            ? f.barcode === editingEntry.barcode
+            : f.id === editingEntry.foodId
+        );
+        if (matchIdx >= 0) {
+          const target = customFoods[matchIdx];
+          await saveCustomFoodsList({
+            ...target,
+            supermarkets: Array.from(new Set([...(target.supermarkets || []), editStore])),
+            prices: {
+              ...(target.prices || {}),
+              ...(unitPrice != null ? { [editStore]: unitPrice } : {}),
+            },
+            packageSizes: {
+              ...(target.packageSizes || {}),
+              ...(packageSizeG != null ? { [editStore]: packageSizeG } : {}),
+            },
+          });
+        }
+      }
+    } catch (e) {
+      Alert.alert('Erro', 'Não foi possível guardar as alterações.');
+    }
+  };
+
+  const handleDuplicateEntry = (item) => {
+    const buttons = [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: `Duplicar em ${selectedMeal}`,
+        onPress: async () => {
+          const now = new Date();
+          const clone = {
+            ...item,
+            id: makeId('log'),
+            dateKey: selectedDateKey,
+            meal: selectedMeal,
+            time: now.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
+          };
+          const nextDiary = [clone, ...diary];
+          setDiary(nextDiary);
+          await AsyncStorage.setItem(DIARY_STORAGE_KEY, JSON.stringify(nextDiary)).catch(() => {});
+        },
+      },
+    ];
+
+    if (selectedDateKey !== todayKey) {
+      buttons.push({
+        text: `Copiar para hoje (${item.meal})`,
+        onPress: async () => {
+          const now = new Date();
+          const clone = {
+            ...item,
+            id: makeId('log'),
+            dateKey: todayKey,
+            meal: item.meal,
+            time: now.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
+          };
+          const nextDiary = [clone, ...diary];
+          setDiary(nextDiary);
+          await AsyncStorage.setItem(DIARY_STORAGE_KEY, JSON.stringify(nextDiary)).catch(() => {});
+          Alert.alert('Copiado', `Adicionado ao ${item.meal} de hoje.`);
+        },
+      });
+    }
+
+    Alert.alert('Duplicar alimento', item.name, buttons);
+  };
+
+  const handleCopyMeal = async (sourceItems, targetDateKey, targetMeal) => {
+    if (!sourceItems || sourceItems.length === 0) return;
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+    const clones = sourceItems.map((item) => ({
+      ...item,
+      id: makeId('log'),
+      dateKey: targetDateKey,
+      meal: targetMeal,
+      time: timeStr,
+    }));
+    const nextDiary = [...clones, ...diary];
+    setDiary(nextDiary);
+    await AsyncStorage.setItem(DIARY_STORAGE_KEY, JSON.stringify(nextDiary)).catch(() => {});
+    Alert.alert(
+      'Refeição copiada',
+      `${clones.length} ${clones.length === 1 ? 'alimento copiado' : 'alimentos copiados'} para ${targetMeal} (${formatDateLabel(targetDateKey, todayKey)}).`
+    );
   };
 
   const handleDeleteEntry = (id) => {
@@ -625,6 +1031,11 @@ export default function NutricaoScreen() {
   };
 
   const previewFactor = Math.max(0, numOrZero(gramsInput)) / 100;
+  const previewCost = computeEntryCost(
+    numOrZero(gramsInput),
+    parseNum(priceInput),
+    parseNum(packageSizeInput)
+  );
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -634,6 +1045,37 @@ export default function NutricaoScreen() {
           {COUNTRY_LABELS[countryCode] || countryCode}
           {favoriteStores.length > 0 ? ` · ${favoriteStores.join(', ')}` : ''}
         </Text>
+
+        {/* Navegação de dia */}
+        <View style={styles.dateBar}>
+          <TouchableOpacity
+            style={styles.dateArrow}
+            onPress={() => setSelectedDateKey((d) => shiftDateKey(d, -1))}
+          >
+            <Ionicons name="chevron-back" size={20} color="#F8FAFC" />
+          </TouchableOpacity>
+          <View style={styles.dateCenter}>
+            <Text style={styles.dateText}>
+              {formatDateLabel(selectedDateKey, todayKey)}
+            </Text>
+            <Text style={styles.dateSub}>{selectedDateKey}</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.dateArrow}
+            onPress={() => setSelectedDateKey((d) => shiftDateKey(d, 1))}
+          >
+            <Ionicons name="chevron-forward" size={20} color="#F8FAFC" />
+          </TouchableOpacity>
+        </View>
+
+        {selectedDateKey !== todayKey && (
+          <TouchableOpacity
+            style={styles.todayPill}
+            onPress={() => setSelectedDateKey(todayKey)}
+          >
+            <Text style={styles.todayPillText}>Voltar a hoje</Text>
+          </TouchableOpacity>
+        )}
 
         {/* Resumo diário */}
         <View style={styles.card}>
@@ -659,6 +1101,16 @@ export default function NutricaoScreen() {
           </View>
           <Text style={styles.macroMeta}>
             Hidratos: {round1(totals.carbs)} g · Gordura: {round1(totals.fat)} g
+          </Text>
+          <Text style={styles.costLine}>
+            Gasto estimado:{' '}
+            <Text style={styles.costValue}>
+              {costStats.pricedCount > 0 ? formatEuro(costStats.total) : '—'}
+            </Text>
+            {dayEntries.length > 0
+              ? ` (${costStats.pricedCount}/${dayEntries.length} itens c/ preço)`
+              : ''}
+            {dailyBudgetRef != null ? ` · Ref.: ${formatEuro(dailyBudgetRef)}/dia` : ''}
           </Text>
         </View>
 
@@ -729,11 +1181,16 @@ export default function NutricaoScreen() {
               {searchResults.map((item) => {
                 const stores = Array.isArray(item.supermarkets) ? item.supermarkets : [];
                 const storeBadges = stores
-                  .map((s) =>
-                    item.prices && item.prices[s] != null
-                      ? `${s} (${item.prices[s]} €)`
-                      : s
-                  )
+                  .map((s) => {
+                    const pr = item.prices && item.prices[s] != null ? formatEuro(item.prices[s]) : '';
+                    const sz =
+                      item.packageSizes && item.packageSizes[s] != null
+                        ? `${item.packageSizes[s]}g`
+                        : '';
+                    if (pr && sz) return `${s} (${pr} / ${sz})`;
+                    if (pr) return `${s} (${pr})`;
+                    return s;
+                  })
                   .join(' · ');
 
                 return (
@@ -749,7 +1206,7 @@ export default function NutricaoScreen() {
                       <Text style={styles.resultMeta}>
                         {item.kcal_100g} kcal · P {item.protein_100g}g · H {item.carbs_100g}g · G {item.fat_100g}g (100g)
                       </Text>
-                      {(item.brand || storeBadges || item.storesHint) ? (
+                      {item.brand || storeBadges || item.storesHint ? (
                         <Text style={styles.resultSub} numberOfLines={1}>
                           {[
                             item.source === 'user' ? 'Guardado' : 'Open Food Facts',
@@ -773,31 +1230,83 @@ export default function NutricaoScreen() {
           )}
         </View>
 
-        {/* Diário de hoje por refeição */}
-        <Text style={styles.diaryHeading}>Registo de hoje ({todayKey})</Text>
+        {/* Diário do dia selecionado por refeição */}
+        <Text style={styles.diaryHeading}>
+          Registo de {formatDateLabel(selectedDateKey, todayKey)}
+        </Text>
         {MEALS.map((meal) => {
-          const items = todayEntries.filter((e) => e.meal === meal);
+          const items = dayEntries.filter((e) => e.meal === meal);
+          const prevItems = prevDayEntries.filter((e) => e.meal === meal);
           const mealKcal = items.reduce((s, e) => s + (Number(e.kcal) || 0), 0);
+          const mealCost = items.reduce(
+            (s, e) => s + (typeof e.estimatedCost === 'number' ? e.estimatedCost : 0),
+            0
+          );
+
           return (
             <View key={meal} style={styles.card}>
               <View style={styles.mealHeader}>
-                <Text style={styles.sectionTitleNoMargin}>{meal}</Text>
-                <Text style={styles.mealKcal}>{Math.round(mealKcal)} kcal</Text>
+                <View style={styles.flex}>
+                  <Text style={styles.sectionTitleNoMargin}>{meal}</Text>
+                  <Text style={styles.mealKcal}>
+                    {Math.round(mealKcal)} kcal
+                    {mealCost > 0 ? ` · ${formatEuro(mealCost)}` : ''}
+                  </Text>
+                </View>
+
+                {items.length === 0 && prevItems.length > 0 && (
+                  <TouchableOpacity
+                    style={styles.copyMealBtn}
+                    onPress={() => handleCopyMeal(prevItems, selectedDateKey, meal)}
+                  >
+                    <Text style={styles.copyMealText}>
+                      Copiar de ontem ({prevItems.length})
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
+                {items.length > 0 && selectedDateKey !== todayKey && (
+                  <TouchableOpacity
+                    style={styles.copyMealBtn}
+                    onPress={() => handleCopyMeal(items, todayKey, meal)}
+                  >
+                    <Text style={styles.copyMealText}>Copiar p/ hoje</Text>
+                  </TouchableOpacity>
+                )}
               </View>
+
               {items.length === 0 ? (
                 <Text style={styles.emptyText}>Sem alimentos registados.</Text>
               ) : (
                 items.map((item) => (
                   <View key={item.id} style={styles.entryRow}>
-                    <View style={styles.flex}>
+                    <TouchableOpacity
+                      style={styles.flex}
+                      onPress={() => openEditEntryModal(item)}
+                    >
                       <Text style={styles.resultName}>{item.name}</Text>
                       <Text style={styles.resultMeta}>
                         {item.grams} g · {item.kcal} kcal · P {item.protein}g
                         {item.supermarket ? ` · ${item.supermarket}` : ''}
+                        {typeof item.estimatedCost === 'number'
+                          ? ` · ${formatEuro(item.estimatedCost)}`
+                          : ''}
                       </Text>
-                    </View>
+                    </TouchableOpacity>
                     <TouchableOpacity
-                      style={styles.deleteBtn}
+                      style={styles.rowIconBtn}
+                      onPress={() => openEditEntryModal(item)}
+                    >
+                      <Ionicons name="create-outline" size={18} color="#94A3B8" />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.rowIconBtn}
+                      onPress={() => handleDuplicateEntry(item)}
+                    >
+                      <Ionicons name="copy-outline" size={17} color="#38BDF8" />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.rowIconBtn}
                       onPress={() => handleDeleteEntry(item.id)}
                     >
                       <Ionicons name="trash-outline" size={18} color="#F87171" />
@@ -810,35 +1319,82 @@ export default function NutricaoScreen() {
         })}
       </ScrollView>
 
-      {/* Modal: Câmara para ler código de barras */}
+      {/* Modal: Câmara em ecrã inteiro com sobreposição absoluta */}
       <Modal
         visible={scannerVisible}
         animationType="slide"
-        onRequestClose={() => setScannerVisible(false)}
+        presentationStyle="fullScreen"
+        onShow={() => mountCameraSoon(120)}
+        onRequestClose={handleCloseScanner}
       >
         <View style={styles.cameraContainer}>
-          <CameraView
-            style={StyleSheet.absoluteFillObject}
-            facing="back"
-            barcodeScannerSettings={{
-              barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128'],
-            }}
-            onBarcodeScanned={handleBarcodeScanned}
-          />
-          <View style={[styles.cameraOverlay, { paddingTop: Math.max(insets.top, 20) }]}>
-            <TouchableOpacity
-              style={styles.closeCameraBtn}
-              onPress={() => setScannerVisible(false)}
-            >
-              <Ionicons name="close" size={26} color="#F8FAFC" />
-            </TouchableOpacity>
+          {cameraMounted && (
+            <CameraView
+              key={`cam-${cameraKey}-${cameraFacing}`}
+              style={styles.cameraPreview}
+              facing={cameraFacing}
+              barcodeScannerSettings={BARCODE_SETTINGS}
+              onCameraReady={() => {
+                setCameraReady(true);
+                setCameraError('');
+              }}
+              onMountError={(e) => {
+                setCameraReady(false);
+                setCameraError(
+                  e?.message || e?.nativeEvent?.message || 'Erro ao iniciar a câmara.'
+                );
+              }}
+              onBarcodeScanned={cameraReady ? handleBarcodeScanned : undefined}
+            />
+          )}
+
+          <View
+            pointerEvents="box-none"
+            style={[
+              styles.cameraOverlay,
+              {
+                paddingTop: Math.max(insets.top, 20),
+                paddingBottom: Math.max(insets.bottom, 32),
+              },
+            ]}
+          >
+            <View style={styles.cameraTopBar}>
+              <View style={styles.cameraLeftActions}>
+                <TouchableOpacity
+                  style={styles.cameraIconBtn}
+                  onPress={handleReloadCamera}
+                >
+                  <Ionicons name="refresh" size={22} color="#F8FAFC" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.cameraIconBtn}
+                  onPress={handleToggleCameraFacing}
+                >
+                  <Ionicons name="camera-reverse-outline" size={22} color="#F8FAFC" />
+                </TouchableOpacity>
+              </View>
+              <TouchableOpacity
+                style={styles.cameraIconBtn}
+                onPress={handleCloseScanner}
+              >
+                <Ionicons name="close" size={26} color="#F8FAFC" />
+              </TouchableOpacity>
+            </View>
+
             <View style={styles.scanFrame} />
-            <Text style={styles.scanHint}>Aponta para o código de barras do produto</Text>
+
+            <Text style={styles.scanHint}>
+              {cameraError
+                ? `Erro: ${cameraError}`
+                : cameraReady
+                ? 'Aponta para o código de barras do produto'
+                : 'A iniciar câmara...'}
+            </Text>
           </View>
         </View>
       </Modal>
 
-      {/* Modal: Registar produto + Escolher supermercado */}
+      {/* Modal: Registar produto + Escolher supermercado e preço */}
       <Modal
         visible={productModalVisible}
         animationType="slide"
@@ -870,13 +1426,15 @@ export default function NutricaoScreen() {
 
                   <View style={styles.previewBox}>
                     <Text style={styles.previewTitle}>
-                      Para {numOrZero(gramsInput)} g em {selectedMeal}:
+                      Para {numOrZero(gramsInput)} g em {selectedMeal} (
+                      {formatDateLabel(selectedDateKey, todayKey)}):
                     </Text>
                     <Text style={styles.previewValues}>
                       {Math.round(activeProduct.kcal_100g * previewFactor)} kcal · P{' '}
                       {round1(activeProduct.protein_100g * previewFactor)}g · H{' '}
                       {round1(activeProduct.carbs_100g * previewFactor)}g · G{' '}
                       {round1(activeProduct.fat_100g * previewFactor)}g
+                      {previewCost != null ? ` · ~${formatEuro(previewCost)}` : ''}
                     </Text>
                   </View>
 
@@ -909,19 +1467,34 @@ export default function NutricaoScreen() {
                   </View>
 
                   {pickedStore !== '' && (
-                    <>
-                      <Text style={[styles.label, styles.labelSpaced]}>
-                        Preço em {pickedStore} (€, opcional)
-                      </Text>
-                      <TextInput
-                        style={styles.input}
-                        placeholder="Ex.: 1,29"
-                        placeholderTextColor="#64748B"
-                        keyboardType="decimal-pad"
-                        value={priceInput}
-                        onChangeText={setPriceInput}
-                      />
-                    </>
+                    <View style={styles.inputsRow}>
+                      <View style={styles.inputGroup}>
+                        <Text style={[styles.label, styles.labelSpaced]}>
+                          Preço embalagem (€)
+                        </Text>
+                        <TextInput
+                          style={styles.input}
+                          placeholder="Ex.: 1,29"
+                          placeholderTextColor="#64748B"
+                          keyboardType="decimal-pad"
+                          value={priceInput}
+                          onChangeText={setPriceInput}
+                        />
+                      </View>
+                      <View style={styles.inputGroup}>
+                        <Text style={[styles.label, styles.labelSpaced]}>
+                          Peso embalagem (g)
+                        </Text>
+                        <TextInput
+                          style={styles.input}
+                          placeholder="Ex.: 500"
+                          placeholderTextColor="#64748B"
+                          keyboardType="decimal-pad"
+                          value={packageSizeInput}
+                          onChangeText={setPackageSizeInput}
+                        />
+                      </View>
+                    </View>
                   )}
 
                   <TouchableOpacity
@@ -1065,7 +1638,7 @@ export default function NutricaoScreen() {
 
               <View style={styles.inputsRow}>
                 <View style={styles.inputGroup}>
-                  <Text style={[styles.label, styles.labelSpaced]}>Preço (€, opcional)</Text>
+                  <Text style={[styles.label, styles.labelSpaced]}>Preço embal. (€)</Text>
                   <TextInput
                     style={styles.input}
                     placeholder="Ex.: 0,89"
@@ -1076,15 +1649,25 @@ export default function NutricaoScreen() {
                   />
                 </View>
                 <View style={styles.inputGroup}>
-                  <Text style={[styles.label, styles.labelSpaced]}>Gramas hoje</Text>
+                  <Text style={[styles.label, styles.labelSpaced]}>Peso embal. (g)</Text>
                   <TextInput
                     style={styles.input}
+                    placeholder="Ex.: 500"
+                    placeholderTextColor="#64748B"
                     keyboardType="decimal-pad"
-                    value={mGrams}
-                    onChangeText={setMGrams}
+                    value={mPackageSize}
+                    onChangeText={setMPackageSize}
                   />
                 </View>
               </View>
+
+              <Text style={[styles.label, styles.labelSpaced]}>Gramas consumidos</Text>
+              <TextInput
+                style={styles.input}
+                keyboardType="decimal-pad"
+                value={mGrams}
+                onChangeText={setMGrams}
+              />
 
               <TouchableOpacity
                 style={[styles.primaryButton, styles.modalActionSpaced]}
@@ -1105,6 +1688,109 @@ export default function NutricaoScreen() {
           </KeyboardAvoidingView>
         </SafeAreaView>
       </Modal>
+
+      {/* Modal: Editar alimento já registado */}
+      <Modal
+        visible={editModalVisible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setEditModalVisible(false)}
+      >
+        <SafeAreaView style={styles.modalSafe} edges={['top', 'bottom']}>
+          <KeyboardAvoidingView
+            style={styles.flex}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          >
+            <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle} numberOfLines={2}>
+                  Editar registo
+                </Text>
+                <TouchableOpacity onPress={() => setEditModalVisible(false)}>
+                  <Ionicons name="close" size={26} color="#94A3B8" />
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.modalSub}>{editingEntry?.name}</Text>
+
+              <Text style={styles.label}>Quantidade (g)</Text>
+              <TextInput
+                style={styles.input}
+                keyboardType="decimal-pad"
+                value={editGrams}
+                onChangeText={setEditGrams}
+              />
+
+              <Text style={[styles.label, styles.labelSpaced]}>Refeição</Text>
+              <View style={styles.chipsWrap}>
+                {MEALS.map((meal) => {
+                  const active = editMeal === meal;
+                  return (
+                    <TouchableOpacity
+                      key={meal}
+                      style={[styles.chip, active && styles.chipSelected]}
+                      onPress={() => setEditMeal(meal)}
+                    >
+                      <Text style={[styles.chipText, active && styles.chipTextSelected]}>
+                        {meal}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.label, styles.labelSpaced]}>Supermercado (opcional)</Text>
+              <View style={styles.chipsWrap}>
+                {allStoreOptions.map((store) => {
+                  const active = editStore === store;
+                  return (
+                    <TouchableOpacity
+                      key={store}
+                      style={[styles.chip, active && styles.chipSelected]}
+                      onPress={() => setEditStore(active ? '' : store)}
+                    >
+                      <Text style={[styles.chipText, active && styles.chipTextSelected]}>
+                        {store}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.inputsRow}>
+                <View style={styles.inputGroup}>
+                  <Text style={[styles.label, styles.labelSpaced]}>Preço embal. (€)</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Ex.: 1,29"
+                    placeholderTextColor="#64748B"
+                    keyboardType="decimal-pad"
+                    value={editPrice}
+                    onChangeText={setEditPrice}
+                  />
+                </View>
+                <View style={styles.inputGroup}>
+                  <Text style={[styles.label, styles.labelSpaced]}>Peso embal. (g)</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Ex.: 500"
+                    placeholderTextColor="#64748B"
+                    keyboardType="decimal-pad"
+                    value={editPackageSize}
+                    onChangeText={setEditPackageSize}
+                  />
+                </View>
+              </View>
+
+              <TouchableOpacity
+                style={[styles.primaryButton, styles.modalActionSpaced]}
+                onPress={handleSaveEditEntry}
+              >
+                <Text style={styles.primaryButtonText}>Guardar alterações</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -1114,7 +1800,32 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   content: { padding: 16, paddingBottom: 40 },
   title: { color: '#F8FAFC', fontSize: 30, fontWeight: '700' },
-  subtitle: { color: '#94A3B8', fontSize: 14, marginBottom: 14 },
+  subtitle: { color: '#94A3B8', fontSize: 14, marginBottom: 12 },
+  dateBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#1E293B',
+    borderRadius: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  dateArrow: { padding: 6 },
+  dateCenter: { alignItems: 'center' },
+  dateText: { color: '#F8FAFC', fontSize: 16, fontWeight: '700' },
+  dateSub: { color: '#94A3B8', fontSize: 12, marginTop: 1 },
+  todayPill: {
+    alignSelf: 'center',
+    marginBottom: 10,
+    backgroundColor: '#1E293B',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  todayPillText: { color: '#22C55E', fontSize: 12, fontWeight: '600' },
   card: {
     backgroundColor: '#1E293B',
     borderRadius: 14,
@@ -1135,6 +1846,8 @@ const styles = StyleSheet.create({
   barFill: { height: '100%', backgroundColor: '#22C55E' },
   barFillAlt: { height: '100%', backgroundColor: '#38BDF8' },
   macroMeta: { color: '#CBD5E1', fontSize: 13 },
+  costLine: { color: '#94A3B8', fontSize: 12, marginTop: 5 },
+  costValue: { color: '#22C55E', fontWeight: '700' },
   chipsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: {
     paddingHorizontal: 12,
@@ -1209,8 +1922,18 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
+    gap: 8,
   },
-  mealKcal: { color: '#22C55E', fontSize: 14, fontWeight: '700' },
+  mealKcal: { color: '#22C55E', fontSize: 13, fontWeight: '700', marginTop: 2 },
+  copyMealBtn: {
+    backgroundColor: '#0F172A',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  copyMealText: { color: '#38BDF8', fontSize: 11, fontWeight: '700' },
   emptyText: { color: '#64748B', fontSize: 13 },
   entryRow: {
     flexDirection: 'row',
@@ -1218,19 +1941,44 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderTopWidth: 1,
     borderTopColor: '#334155',
+    gap: 4,
   },
-  deleteBtn: { padding: 6 },
-  cameraContainer: { flex: 1, backgroundColor: '#000' },
-  cameraOverlay: {
+  rowIconBtn: { padding: 6 },
+  cameraContainer: {
     flex: 1,
+    position: 'relative',
+    backgroundColor: '#000',
+  },
+  cameraPreview: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+  },
+  cameraOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 10,
+    elevation: 10,
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingBottom: 60,
+    backgroundColor: 'transparent',
   },
-  closeCameraBtn: {
-    alignSelf: 'flex-end',
-    marginRight: 20,
-    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+  cameraTopBar: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+  },
+  cameraLeftActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  cameraIconBtn: {
+    backgroundColor: 'rgba(15, 23, 42, 0.75)',
     padding: 10,
     borderRadius: 24,
   },
@@ -1249,6 +1997,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 8,
     borderRadius: 20,
+    textAlign: 'center',
   },
   modalSafe: { flex: 1, backgroundColor: '#0F172A' },
   modalContent: { padding: 18, paddingBottom: 40 },
