@@ -10,7 +10,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-const STORAGE_KEY = '@ginasio_dados_v1';
+const WORKOUT_STORAGE_KEY = '@ginasio_dados_v1';
+const PROFILE_STORAGE_KEY = '@ginasio_perfil_v1';
+
+const COUNTRY_LABELS = {
+  pt: 'Portugal',
+  br: 'Brasil',
+  es: 'Espanha',
+  gb: 'Reino Unido',
+  fr: 'França',
+  world: 'Outro',
+};
 
 const getLocalDateKey = (date = new Date()) => {
   const y = date.getFullYear();
@@ -22,21 +32,57 @@ const getLocalDateKey = (date = new Date()) => {
 export default function HojeScreen({ navigation }) {
   const [todayCount, setTodayCount] = useState(0);
   const [todayVolume, setTodayVolume] = useState(0);
+  const [profile, setProfile] = useState(null);
   const todayKey = getLocalDateKey();
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
-      AsyncStorage.getItem(STORAGE_KEY)
-        .then((raw) => {
-          if (!active || !raw) return;
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed.sets)) {
-            const todaySets = parsed.sets.filter((s) => s.dateKey === todayKey);
-            setTodayCount(todaySets.length);
-            setTodayVolume(
-              todaySets.reduce((sum, s) => sum + s.weight * s.reps, 0)
-            );
+
+      Promise.all([
+        AsyncStorage.getItem(WORKOUT_STORAGE_KEY),
+        AsyncStorage.getItem(PROFILE_STORAGE_KEY),
+      ])
+        .then(([rawWorkout, rawProfile]) => {
+          if (!active) return;
+
+          if (rawWorkout) {
+            try {
+              const parsed = JSON.parse(rawWorkout);
+              if (Array.isArray(parsed.sets)) {
+                const todaySets = parsed.sets.filter(
+                  (s) => s.dateKey === todayKey
+                );
+                setTodayCount(todaySets.length);
+                setTodayVolume(
+                  todaySets.reduce((sum, s) => sum + s.weight * s.reps, 0)
+                );
+              } else {
+                setTodayCount(0);
+                setTodayVolume(0);
+              }
+            } catch (e) {
+              setTodayCount(0);
+              setTodayVolume(0);
+            }
+          } else {
+            setTodayCount(0);
+            setTodayVolume(0);
+          }
+
+          if (rawProfile) {
+            try {
+              const parsedProfile = JSON.parse(rawProfile);
+              if (parsedProfile && typeof parsedProfile === 'object') {
+                setProfile(parsedProfile);
+              } else {
+                setProfile(null);
+              }
+            } catch (e) {
+              setProfile(null);
+            }
+          } else {
+            setProfile(null);
           }
         })
         .catch(() => {});
@@ -47,11 +93,64 @@ export default function HojeScreen({ navigation }) {
     }, [todayKey])
   );
 
+  const greeting = profile?.name ? `Olá, ${profile.name}` : 'Hoje';
+  const countryLabel = profile?.country
+    ? COUNTRY_LABELS[profile.country] || profile.country
+    : null;
+  const subtitleParts = [todayKey];
+  if (countryLabel) subtitleParts.push(countryLabel);
+  if (profile?.supermarket) subtitleParts.push(profile.supermarket);
+
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>Hoje</Text>
-        <Text style={styles.subtitle}>{todayKey}</Text>
+        <Text style={styles.title}>{greeting}</Text>
+        <Text style={styles.subtitle}>{subtitleParts.join(' · ')}</Text>
+
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>Metas de hoje</Text>
+          {profile ? (
+            <>
+              <View style={styles.statsRow}>
+                <View style={styles.statBox}>
+                  <Text style={styles.statValue}>
+                    0 / {profile.calories}
+                  </Text>
+                  <Text style={styles.statLabel}>kcal</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statValue}>
+                    0 / {profile.protein} g
+                  </Text>
+                  <Text style={styles.statLabel}>Proteína</Text>
+                </View>
+              </View>
+              <Text style={styles.macroLine}>
+                Hidratos: {profile.carbs} g · Gordura: {profile.fat} g
+                {profile.weeklyBudget
+                  ? ` · Orçamento: ${profile.weeklyBudget} €/sem`
+                  : ''}
+              </Text>
+              <Text style={styles.hint}>
+                Os valores consumidos atualizam sozinhos quando adicionarmos o diário na aba Nutrição.
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={styles.text}>
+                Ainda não configuraste o teu país, supermercado e metas diárias.
+              </Text>
+              <TouchableOpacity
+                style={[styles.secondaryButton, styles.buttonSpaced]}
+                onPress={() => navigation.navigate('Perfil')}
+              >
+                <Text style={styles.secondaryButtonText}>
+                  Configurar Perfil e Metas
+                </Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
 
         <View style={styles.statsRow}>
           <View style={styles.statCard}>
@@ -62,15 +161,6 @@ export default function HojeScreen({ navigation }) {
             <Text style={styles.statValue}>{Math.round(todayVolume)} kg</Text>
             <Text style={styles.statLabel}>Volume hoje</Text>
           </View>
-        </View>
-
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>Resumo do dia</Text>
-          <Text style={styles.text}>
-            Quando ligarmos a Nutrição, vais ver aqui as calorias e proteína
-            que faltam hoje — e sugestões de refeições baratas ajustadas ao teu
-            treino.
-          </Text>
         </View>
 
         <View style={styles.card}>
@@ -98,7 +188,7 @@ const styles = StyleSheet.create({
   content: { padding: 16, paddingBottom: 32 },
   title: { color: '#F8FAFC', fontSize: 30, fontWeight: '700' },
   subtitle: { color: '#94A3B8', fontSize: 14, marginBottom: 16 },
-  statsRow: { flexDirection: 'row', gap: 10, marginBottom: 16 },
+  statsRow: { flexDirection: 'row', gap: 10, marginBottom: 14 },
   statCard: {
     flex: 1,
     backgroundColor: '#1E293B',
@@ -106,7 +196,16 @@ const styles = StyleSheet.create({
     padding: 16,
     alignItems: 'center',
   },
-  statValue: { color: '#22C55E', fontSize: 22, fontWeight: '700' },
+  statBox: {
+    flex: 1,
+    backgroundColor: '#0F172A',
+    borderRadius: 10,
+    padding: 12,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  statValue: { color: '#22C55E', fontSize: 20, fontWeight: '700' },
   statLabel: { color: '#94A3B8', fontSize: 12, marginTop: 4 },
   card: {
     backgroundColor: '#1E293B',
@@ -118,9 +217,11 @@ const styles = StyleSheet.create({
     color: '#F8FAFC',
     fontSize: 16,
     fontWeight: '600',
-    marginBottom: 8,
+    marginBottom: 10,
   },
   text: { color: '#CBD5E1', fontSize: 14, lineHeight: 20 },
+  macroLine: { color: '#CBD5E1', fontSize: 13, marginBottom: 6 },
+  hint: { color: '#64748B', fontSize: 12, lineHeight: 17 },
   primaryButton: {
     backgroundColor: '#22C55E',
     borderRadius: 10,
@@ -137,5 +238,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#334155',
   },
+  buttonSpaced: { marginTop: 12 },
   secondaryButtonText: { color: '#F8FAFC', fontWeight: '600', fontSize: 15 },
 });
