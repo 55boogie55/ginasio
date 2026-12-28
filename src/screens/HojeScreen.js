@@ -1,17 +1,12 @@
 import React, { useCallback, useState } from 'react';
-import {
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
+import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 const WORKOUT_STORAGE_KEY = '@ginasio_dados_v1';
 const PROFILE_STORAGE_KEY = '@ginasio_perfil_v1';
+const DIARY_STORAGE_KEY = '@ginasio_nutricao_diario_v1';
 
 const COUNTRY_LABELS = {
   pt: 'Portugal',
@@ -19,7 +14,7 @@ const COUNTRY_LABELS = {
   es: 'Espanha',
   gb: 'Reino Unido',
   fr: 'França',
-  world: 'Outro',
+  world: 'Mundial',
 };
 
 const getLocalDateKey = (date = new Date()) => {
@@ -32,6 +27,7 @@ const getLocalDateKey = (date = new Date()) => {
 export default function HojeScreen({ navigation }) {
   const [todayCount, setTodayCount] = useState(0);
   const [todayVolume, setTodayVolume] = useState(0);
+  const [consumed, setConsumed] = useState({ kcal: 0, protein: 0, carbs: 0, fat: 0 });
   const [profile, setProfile] = useState(null);
   const todayKey = getLocalDateKey();
 
@@ -42,47 +38,53 @@ export default function HojeScreen({ navigation }) {
       Promise.all([
         AsyncStorage.getItem(WORKOUT_STORAGE_KEY),
         AsyncStorage.getItem(PROFILE_STORAGE_KEY),
+        AsyncStorage.getItem(DIARY_STORAGE_KEY),
       ])
-        .then(([rawWorkout, rawProfile]) => {
+        .then(([rawWorkout, rawProfile, rawDiary]) => {
           if (!active) return;
 
           if (rawWorkout) {
             try {
               const parsed = JSON.parse(rawWorkout);
-              if (Array.isArray(parsed.sets)) {
-                const todaySets = parsed.sets.filter(
-                  (s) => s.dateKey === todayKey
-                );
-                setTodayCount(todaySets.length);
-                setTodayVolume(
-                  todaySets.reduce((sum, s) => sum + s.weight * s.reps, 0)
-                );
-              } else {
-                setTodayCount(0);
-                setTodayVolume(0);
-              }
+              const todaySets = Array.isArray(parsed.sets)
+                ? parsed.sets.filter((s) => s.dateKey === todayKey)
+                : [];
+              setTodayCount(todaySets.length);
+              setTodayVolume(todaySets.reduce((sum, s) => sum + s.weight * s.reps, 0));
             } catch (e) {
               setTodayCount(0);
               setTodayVolume(0);
             }
-          } else {
-            setTodayCount(0);
-            setTodayVolume(0);
           }
 
           if (rawProfile) {
             try {
-              const parsedProfile = JSON.parse(rawProfile);
-              if (parsedProfile && typeof parsedProfile === 'object') {
-                setProfile(parsedProfile);
-              } else {
-                setProfile(null);
-              }
+              setProfile(JSON.parse(rawProfile));
             } catch (e) {
               setProfile(null);
             }
-          } else {
-            setProfile(null);
+          }
+
+          if (rawDiary) {
+            try {
+              const entries = JSON.parse(rawDiary);
+              const todayFoods = Array.isArray(entries)
+                ? entries.filter((item) => item.dateKey === todayKey)
+                : [];
+              setConsumed(
+                todayFoods.reduce(
+                  (acc, e) => ({
+                    kcal: acc.kcal + (Number(e.kcal) || 0),
+                    protein: acc.protein + (Number(e.protein) || 0),
+                    carbs: acc.carbs + (Number(e.carbs) || 0),
+                    fat: acc.fat + (Number(e.fat) || 0),
+                  }),
+                  { kcal: 0, protein: 0, carbs: 0, fat: 0 }
+                )
+              );
+            } catch (e) {
+              setConsumed({ kcal: 0, protein: 0, carbs: 0, fat: 0 });
+            }
           }
         })
         .catch(() => {});
@@ -97,9 +99,14 @@ export default function HojeScreen({ navigation }) {
   const countryLabel = profile?.country
     ? COUNTRY_LABELS[profile.country] || profile.country
     : null;
+  const storesList = Array.isArray(profile?.supermarkets)
+    ? profile.supermarkets.join(', ')
+    : profile?.supermarket || '';
   const subtitleParts = [todayKey];
   if (countryLabel) subtitleParts.push(countryLabel);
-  if (profile?.supermarket) subtitleParts.push(profile.supermarket);
+  if (storesList) subtitleParts.push(storesList);
+
+  const protLeft = profile ? Math.max(0, Math.round((profile.protein - consumed.protein) * 10) / 10) : null;
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -108,45 +115,37 @@ export default function HojeScreen({ navigation }) {
         <Text style={styles.subtitle}>{subtitleParts.join(' · ')}</Text>
 
         <View style={styles.card}>
-          <Text style={styles.sectionTitle}>Metas de hoje</Text>
+          <Text style={styles.sectionTitle}>Resumo alimentar</Text>
           {profile ? (
             <>
               <View style={styles.statsRow}>
                 <View style={styles.statBox}>
                   <Text style={styles.statValue}>
-                    0 / {profile.calories}
+                    {Math.round(consumed.kcal)} / {profile.calories}
                   </Text>
                   <Text style={styles.statLabel}>kcal</Text>
                 </View>
                 <View style={styles.statBox}>
                   <Text style={styles.statValue}>
-                    0 / {profile.protein} g
+                    {Math.round(consumed.protein * 10) / 10} / {profile.protein} g
                   </Text>
                   <Text style={styles.statLabel}>Proteína</Text>
                 </View>
               </View>
               <Text style={styles.macroLine}>
-                Hidratos: {profile.carbs} g · Gordura: {profile.fat} g
-                {profile.weeklyBudget
-                  ? ` · Orçamento: ${profile.weeklyBudget} €/sem`
-                  : ''}
-              </Text>
-              <Text style={styles.hint}>
-                Os valores consumidos atualizam sozinhos quando adicionarmos o diário na aba Nutrição.
+                Faltam {protLeft} g de proteína · Hidratos: {Math.round(consumed.carbs * 10) / 10} g · Gordura: {Math.round(consumed.fat * 10) / 10} g
               </Text>
             </>
           ) : (
             <>
               <Text style={styles.text}>
-                Ainda não configuraste o teu país, supermercado e metas diárias.
+                Configura o teu país, supermercados e metas diárias no Perfil.
               </Text>
               <TouchableOpacity
                 style={[styles.secondaryButton, styles.buttonSpaced]}
                 onPress={() => navigation.navigate('Perfil')}
               >
-                <Text style={styles.secondaryButtonText}>
-                  Configurar Perfil e Metas
-                </Text>
+                <Text style={styles.secondaryButtonText}>Configurar Perfil</Text>
               </TouchableOpacity>
             </>
           )}
@@ -205,7 +204,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#334155',
   },
-  statValue: { color: '#22C55E', fontSize: 20, fontWeight: '700' },
+  statValue: { color: '#22C55E', fontSize: 19, fontWeight: '700' },
   statLabel: { color: '#94A3B8', fontSize: 12, marginTop: 4 },
   card: {
     backgroundColor: '#1E293B',
@@ -213,15 +212,9 @@ const styles = StyleSheet.create({
     padding: 16,
     marginBottom: 14,
   },
-  sectionTitle: {
-    color: '#F8FAFC',
-    fontSize: 16,
-    fontWeight: '600',
-    marginBottom: 10,
-  },
+  sectionTitle: { color: '#F8FAFC', fontSize: 16, fontWeight: '600', marginBottom: 10 },
   text: { color: '#CBD5E1', fontSize: 14, lineHeight: 20 },
-  macroLine: { color: '#CBD5E1', fontSize: 13, marginBottom: 6 },
-  hint: { color: '#64748B', fontSize: 12, lineHeight: 17 },
+  macroLine: { color: '#CBD5E1', fontSize: 13 },
   primaryButton: {
     backgroundColor: '#22C55E',
     borderRadius: 10,
