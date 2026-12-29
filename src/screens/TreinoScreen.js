@@ -16,6 +16,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import MuscleMap from '../components/MuscleMap';
 
 const WORKOUT_STORAGE_KEY = '@ginasio_dados_v1';
 
@@ -1101,24 +1102,35 @@ const getExerciseInfo = (name, metaMap) => {
   if (stored && typeof stored === 'object') {
     return {
       name,
-      primary: Array.isArray(stored.primary) && stored.primary.length > 0
-        ? stored.primary
-        : builtin?.primary || ['Outro'],
+      primary:
+        Array.isArray(stored.primary) && stored.primary.length > 0
+          ? stored.primary
+          : builtin?.primary || ['Outro'],
       secondary: Array.isArray(stored.secondary)
         ? stored.secondary
         : builtin?.secondary || [],
       focus: stored.focus || builtin?.focus || 'Exercício personalizado',
       equipment: stored.equipment || builtin?.equipment || 'Personalizado',
       aliases: stored.aliases || builtin?.aliases || '',
-      angle: stored.angle || builtin?.angle || 'Ajusta a amplitude para não sentires desconforto articular.',
-      cues: stored.cues || builtin?.cues || 'Mantém controlo na descida e estabilidade no tronco.',
-      mistakes: stored.mistakes || builtin?.mistakes || 'Evita usar impulso ou sacrificar a técnica por carga.',
+      angle:
+        stored.angle ||
+        builtin?.angle ||
+        'Ajusta a amplitude para não sentires desconforto articular.',
+      cues:
+        stored.cues ||
+        builtin?.cues ||
+        'Mantém controlo na descida e estabilidade no tronco.',
+      mistakes:
+        stored.mistakes ||
+        builtin?.mistakes ||
+        'Evita usar impulso ou sacrificar a técnica por carga.',
     };
   }
 
   if (builtin) return builtin;
 
-  const fallbackMuscle = typeof stored === 'string' && stored.trim() ? stored.trim() : 'Outro';
+  const fallbackMuscle =
+    typeof stored === 'string' && stored.trim() ? stored.trim() : 'Outro';
   return {
     name,
     primary: [fallbackMuscle],
@@ -1159,7 +1171,12 @@ const normalizeLoadedWorkout = (raw) => {
       parsed.exercises.forEach((item) => {
         if (typeof item === 'string' && item.trim()) {
           exercisesSet.add(item.trim());
-        } else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name.trim()) {
+        } else if (
+          item &&
+          typeof item === 'object' &&
+          typeof item.name === 'string' &&
+          item.name.trim()
+        ) {
           const cleanName = item.name.trim();
           exercisesSet.add(cleanName);
           if (typeof item.muscle === 'string' && item.muscle.trim() && !meta[cleanName]) {
@@ -1197,15 +1214,16 @@ const normalizeLoadedWorkout = (raw) => {
                 ? Number(r.restSeconds)
                 : 90,
             exercises: Array.isArray(r.exercises)
-              ? r.exercises.filter((it) =>
-                  (typeof it === 'string' && it.trim()) || isSupersetItem(it)
+              ? r.exercises.filter(
+                  (it) => (typeof it === 'string' && it.trim()) || isSupersetItem(it)
                 )
               : [],
           }))
       : DEFAULT_ROUTINES;
 
     const defaultRestSeconds =
-      Number.isFinite(Number(parsed.defaultRestSeconds)) && Number(parsed.defaultRestSeconds) >= 5
+      Number.isFinite(Number(parsed.defaultRestSeconds)) &&
+      Number(parsed.defaultRestSeconds) >= 5
         ? Math.round(Number(parsed.defaultRestSeconds))
         : 90;
 
@@ -1264,6 +1282,7 @@ export default function TreinoScreen() {
   const [timerLabel, setTimerLabel] = useState('Descanso global');
   const timerEndRef = useRef(null);
   const timerFinishedRef = useRef(false);
+  const hasLoadedTimerRef = useRef(false);
 
   // Modal: personalizar descanso
   const [restModalVisible, setRestModalVisible] = useState(false);
@@ -1338,7 +1357,8 @@ export default function TreinoScreen() {
           setSelectedExercise((prev) =>
             norm.exercises.includes(prev) ? prev : norm.exercises[0] || ''
           );
-          if (!timerRunning) {
+          if (!hasLoadedTimerRef.current) {
+            hasLoadedTimerRef.current = true;
             setTimerRemaining(norm.defaultRestSeconds);
           }
         })
@@ -1347,7 +1367,7 @@ export default function TreinoScreen() {
       return () => {
         active = false;
       };
-    }, [timerRunning])
+    }, [])
   );
 
   // Tick preciso do temporizador
@@ -1469,6 +1489,15 @@ export default function TreinoScreen() {
     const maxScore = entries.length > 0 ? Math.max(...entries.map((e) => e.score)) : 1;
     return entries.map((e) => ({ ...e, pct: Math.round((e.score / maxScore) * 100) }));
   }, [daySets, exerciseMeta]);
+
+  const dailyMuscleScores = useMemo(
+    () =>
+      dailyMuscleWork.reduce((acc, item) => {
+        acc[item.muscle] = item.score;
+        return acc;
+      }, {}),
+    [dailyMuscleWork]
+  );
 
   const dayGroups = useMemo(() => {
     const map = new Map();
@@ -2028,7 +2057,9 @@ export default function TreinoScreen() {
   };
 
   const addSingleToRoutine = (name) => {
-    setRtItems((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]));
+    setRtItems((prev) =>
+      prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]
+    );
   };
 
   const moveRoutineItem = (index, delta) => {
@@ -2105,7 +2136,12 @@ export default function TreinoScreen() {
     } else {
       nextRoutines = [
         ...routines,
-        { id: makeId('rt'), name: cleanName, restSeconds: Math.round(restSec), exercises: rtItems },
+        {
+          id: makeId('rt'),
+          name: cleanName,
+          restSeconds: Math.round(restSec),
+          exercises: rtItems,
+        },
       ];
     }
 
@@ -2666,8 +2702,18 @@ export default function TreinoScreen() {
                 <View style={styles.card}>
                   <Text style={styles.sectionTitle}>Músculos trabalhados neste dia</Text>
                   <Text style={styles.muscleNote}>
-                    Séries equivalentes (primário = 1,0 · secundário = 0,5)
+                    Séries equivalentes (primário = 1,0 · secundário = 0,5) · toca num músculo para abrir o guia
                   </Text>
+                  <MuscleMap
+                    mode="heatmap"
+                    scores={dailyMuscleScores}
+                    onPressMuscle={(muscle) => {
+                      if (MUSCLE_GUIDES[muscle]) {
+                        setGuideMuscle(muscle);
+                        setTab('guia');
+                      }
+                    }}
+                  />
                   {dailyMuscleWork.map((item) => (
                     <View key={item.muscle} style={styles.muscleBarRow}>
                       <Text style={styles.muscleBarName}>{item.muscle}</Text>
@@ -3136,7 +3182,13 @@ export default function TreinoScreen() {
                   </Text>
 
                   <View style={styles.card}>
-                    <Text style={styles.label}>Músculos primários</Text>
+                    <MuscleMap
+                      mode="exercise"
+                      scale={0.85}
+                      primary={guideInfo.primary}
+                      secondary={guideInfo.secondary}
+                    />
+                    <Text style={[styles.label, styles.mt10]}>Músculos primários</Text>
                     <Text style={styles.guidePrimaryText}>
                       {guideInfo.primary.join(', ')}
                     </Text>
